@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         学习通：视频结束后切到下一未完成章节
 // @namespace    local.xuexitong.next-unwatched
-// @version      0.4.0
-// @description  适用于各学校同结构的学习通课程页：视频结束后切到下一个未完成章节。
+// @version      0.5.0
+// @description  适用于各学校同结构的学习通课程页：视频结束后继续查找下一个未完成视频。
 // @match        *://*/mycourse/studentstudy*
 // @match        *://*.chaoxing.com/*
 // @match        *://*.gdhkmooc.com/*
@@ -78,33 +78,59 @@
   // 这套页面的播放器嵌在 #iframe 内的第二层 iframe，页面源码也直接访问其内容。
   // 从顶层补充监听，避免播放器 iframe 没有执行用户脚本时漏掉 ended 事件。
   const topBoundVideos = new WeakSet();
-  function allVideos(doc = document, found = []) {
-    found.push(...doc.querySelectorAll('video'));
-    doc.querySelectorAll('iframe').forEach(frame => {
-      try {
-        if (frame.contentDocument?.documentElement) allVideos(frame.contentDocument, found);
-      } catch { /* 跨域 iframe 无法从顶层读取。 */ }
-    });
-    return found;
-  }
+  const observedDocs = new WeakSet();
   function scanFrames(doc = document) {
     doc.querySelectorAll('video').forEach(video => {
       if (topBoundVideos.has(video)) return;
       topBoundVideos.add(video);
       video.addEventListener('ended', () => scheduleMove(video));
     });
+    if (!observedDocs.has(doc)) {
+      observedDocs.add(doc);
+      new MutationObserver(() => scanFrames(doc)).observe(doc.documentElement, { childList: true, subtree: true });
+    }
     doc.querySelectorAll('iframe').forEach(frame => {
+      if (!frame.dataset.xuexitongScanBound) {
+        frame.dataset.xuexitongScanBound = '1';
+        frame.addEventListener('load', () => {
+          try { if (frame.contentDocument?.documentElement) scanFrames(frame.contentDocument); } catch {}
+        });
+      }
       try {
         if (frame.contentDocument?.documentElement) scanFrames(frame.contentDocument);
       } catch { /* 跨域播放器交给 iframe 内的消息监听器。 */ }
     });
   }
-  setInterval(scanFrames, 1200);
   scanFrames();
+
+  function currentCardVideos(doc = null, found = []) {
+    if (!doc) {
+      try { doc = document.querySelector('#iframe')?.contentDocument; } catch { return found; }
+    }
+    if (!doc) return found;
+    found.push(...doc.querySelectorAll('video, #video_html5_api'));
+    doc.querySelectorAll('iframe').forEach(frame => {
+      try { if (frame.contentDocument?.documentElement) currentCardVideos(frame.contentDocument, found); } catch {}
+    });
+    return found;
+  }
+
+  function cardHasVideo() {
+    try {
+      const doc = document.querySelector('#iframe')?.contentDocument;
+      return !!doc?.querySelector('video, #video_html5_api, iframe.ans-insertvideo-online');
+    } catch { return false; }
+  }
+
+  function playCurrentCardVideo() {
+    try { window.playFirstVideo?.(); } catch {}
+    const video = currentCardVideos().find(item => !item.ended && item.paused);
+    video?.play().catch(() => status('浏览器拦截播放；请前台点一次播放'));
+  }
 
   function currentChapterId() {
     return document.querySelector('#chapterIdid')?.value ||
-      document.querySelector('#curChapterId')?.value ||
+      document.querySelector('#coursetree .posCatalog_active[id^="cur"]')?.id.slice(3) ||
       new URLSearchParams(location.search).get('chapterId');
   }
 
@@ -127,41 +153,151 @@
     return !!row.querySelector('.orange01, .orangeNew, .catalog_points_yi');
   }
 
-  function moveNext() {
+  function waitForChapterVideo(chapterId, timeout = 9000) {
+    return new Promise(resolve => {
+      const started = Date.now();
+      const timer = setInterval(() => {
+        if (!enabled) {
+          clearInterval(timer);
+          resolve(false);
+          return;
+        }
+        if (currentChapterId() === chapterId && cardHasVideo()) {
+          clearInterval(timer);
+          resolve(true);
+          return;
+        }
+        if (Date.now() - started >= timeout) {
+          clearInterval(timer);
+          resolve(false);
+        }
+      }, 500);
+    });
+  }
+
+  function waitForCardVideo(chapterId, cardId, timeout = 9000) {
+    return new Promise(resolve => {
+      const started = Date.now();
+      const timer = setInterval(() => {
+        if (!enabled) {
+          clearInterval(timer);
+          resolve(false);
+          return;
+        }
+        if (currentChapterId() === chapterId && activeCardId() === cardId && cardHasVideo()) {
+          clearInterval(timer);
+          resolve(true);
+          return;
+        }
+        if (Date.now() - started >= timeout) {
+          clearInterval(timer);
+          resolve(false);
+        }
+      }, 500);
+    });
+  }
+
+  async function advanceWithinChapter() {
+    const tabs = [...document.querySelectorAll('#prev_tab .prev_ul li[cardid]')];
+    const currentCard = activeCardId();
+    const index = tabs.findIndex(tab => tab.getAttribute('cardid') === currentCard);
+    if (index < 0 || index >= tabs.length - 1 || typeof window.changeDisplayContent !== 'function') return false;
+    const chapterId = currentChapterId();
+    const courseId = document.querySelector('#curCourseId')?.value;
+    const clazzId = document.querySelector('#curClazzId')?.value;
+    const attemptedCards = new Set();
+    for (let i = index + 1; i < tabs.length && enabled; i++) {
+      const cardId = tabs[i].getAttribute('cardid');
+      if (!cardId || attemptedCards.has(cardId)) continue;
+      attemptedCards.add(cardId);
+      status('检查本章后续内容');
+      try {
+        window.changeDisplayContent(i + 1, tabs.length, chapterId, courseId, clazzId, '');
+      } catch { continue; }
+      const foundVideo = await waitForCardVideo(chapterId, cardId);
+      if (foundVideo) {
+        status('本章找到后续视频');
+        playCurrentCardVideo();
+        return true;
+      }
+    }
+    return false;
+  }
+
+  async function advanceToNextVideo() {
     if (!enabled || moving) return;
-    const rows = chapterRows();
-    const index = currentIndex(rows);
-    if (index < 0) { status('没识别到当前章节'); return; }
-    const next = rows.slice(index + 1).find(isUnfinished);
-    if (!next) { status('后面没有明确标记未完成的章节'); return; }
-    const link = next.querySelector('.posCatalog_name') || next;
     moving = true;
-    status(`正在切换到 ${link.textContent.trim().slice(0, 24)}`);
-    link.click();
-    setTimeout(() => {
-      moving = false;
-      status(currentChapterId() === next.id.slice(3) ? '已切换，等待视频结束' : '点击未生效，请反馈此提示');
-    }, 5000);
+    const attempted = new Set();
+    let attempts = 0;
+    while (enabled && attempts++ < 50) {
+      if (await advanceWithinChapter()) {
+        moving = false;
+        return;
+      }
+      const rows = chapterRows();
+      const index = currentIndex(rows);
+      if (index < 0) { status('没识别到当前章节'); break; }
+      const next = rows.slice(index + 1).find(row => isUnfinished(row) && !attempted.has(row.id));
+      if (!next) { status('后面没有未完成的视频任务'); break; }
+      attempted.add(next.id);
+      const nextId = next.id.slice(3);
+      const title = next.querySelector('.posCatalog_name')?.textContent.trim() || next.textContent.trim();
+      status(`检查下一项：${title.slice(0, 22)}`);
+      try {
+        const courseId = document.querySelector('#curCourseId')?.value;
+        const clazzId = document.querySelector('#curClazzId')?.value;
+        const cpi = document.querySelector('#curCpi')?.value;
+        if (typeof window.getTeacherAjax === 'function' && courseId && clazzId && cpi) {
+          window.getTeacherAjax(courseId, clazzId, nextId, cpi, '', '', 'false');
+        } else {
+          (next.querySelector('.posCatalog_name') || next).click();
+        }
+      } catch {
+        (next.querySelector('.posCatalog_name') || next).click();
+      }
+      await new Promise(resolve => setTimeout(resolve, 700));
+      const foundVideo = await waitForChapterVideo(nextId);
+      if (foundVideo) {
+        moving = false;
+        status(`找到视频：${title.slice(0, 22)}`);
+        playCurrentCardVideo();
+        return;
+      }
+      // PPT、文档等没有视频的任务点不做完成标记，继续查找后面的未完成视频。
+      if (currentChapterId() !== nextId) {
+        status('章节加载未确认，继续检查');
+      } else {
+        status(`跳过无视频项：${title.slice(0, 20)}`);
+      }
+    }
+    moving = false;
+    if (enabled && attempts >= 50) status('连续查找次数已达上限');
   }
 
   function scheduleMove(video = null) {
-    if (!enabled || Date.now() - lastEndedAt < 10000) return;
+    if (!enabled || Date.now() - lastEndedAt < 5000) return;
     lastEndedAt = Date.now();
     const chapterId = currentChapterId();
     const cardId = activeCardId();
-    status('检测到视频结束，等待平台切换');
-    // 优先给页面原有的“下一视频”逻辑时间；它能处理同章多视频和卡片。
-    setTimeout(() => {
-      if (!enabled || currentChapterId() !== chapterId || activeCardId() !== cardId) return;
-      const pending = allVideos().find(v => !v.ended && v !== video);
-      if (pending) {
-        if (pending.paused) pending.play().catch(() => status('同章还有视频，请点播放'));
+    status(document.hidden ? '后台等待视频结束处理' : '视频结束，等待页面切换');
+    setTimeout(async () => {
+      if (!enabled) return;
+      const chapterChanged = currentChapterId() !== chapterId;
+      const cardChanged = activeCardId() !== cardId;
+      if ((chapterChanged || cardChanged) && cardHasVideo()) {
+        status('页面已切换到视频');
+        playCurrentCardVideo();
         return;
       }
-      if (video && !video.ended) return; // 页面可能已在同一个播放器中载入下一视频。
-      if (video && !video.isConnected) return;
-      moveNext();
-    }, 10000);
+      const pending = currentCardVideos().find(v => !v.ended && v !== video);
+      if (pending) {
+        status('当前卡片还有视频，继续播放');
+        if (pending.paused) pending.play().catch(() => status('浏览器拦截播放；请前台点一次播放'));
+        return;
+      }
+      if (video && (!video.ended || !video.isConnected) && !chapterChanged && !cardChanged) return;
+      await advanceToNextVideo();
+    }, 5000);
   }
 
   window.addEventListener('message', event => {
